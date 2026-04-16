@@ -1,0 +1,157 @@
+version: 2.1
+
+orbs:
+  terraform: circleci/terraform@3.2
+  aws-cli: circleci/aws-cli@4.1
+
+executors:
+  default:
+    docker:
+      - image: cimg/python:3.11
+    resource_class: medium
+
+jobs:
+  terraform-validate:
+    executor: default
+    steps:
+      - checkout
+      - terraform/install:
+          terraform_version: 1.7.0
+      - run:
+          name: Terraform Format Check
+          command: terraform fmt -check -recursive
+          working_directory: data-pipeline-poc/terraform
+      - run:
+          name: Terraform Init
+          command: terraform init -backend=false
+          working_directory: data-pipeline-poc/terraform
+      - run:
+          name: Terraform Validate
+          command: terraform validate
+          working_directory: data-pipeline-poc/terraform
+
+  terraform-plan:
+    executor: default
+    steps:
+      - checkout
+      - terraform/install:
+          terraform_version: 1.7.0
+      - aws-cli/setup
+      - run:
+          name: Terraform Init
+          command: terraform init
+          working_directory: data-pipeline-poc/terraform
+      - run:
+          name: Terraform Plan
+          command: terraform plan -var-file=environments/sandbox.tfvars -out=tfplan
+          working_directory: data-pipeline-poc/terraform
+      - persist_to_workspace:
+          root: data-pipeline-poc/terraform
+          paths:
+            - tfplan
+            - .terraform
+            - .terraform.lock.hcl
+
+  terraform-apply:
+    executor: default
+    steps:
+      - checkout
+      - terraform/install:
+          terraform_version: 1.7.0
+      - aws-cli/setup
+      - attach_workspace:
+          at: data-pipeline-poc/terraform
+      - run:
+          name: Terraform Apply
+          command: terraform apply -auto-approve tfplan
+          working_directory: data-pipeline-poc/terraform
+
+  deploy-glue-scripts:
+    executor: default
+    steps:
+      - checkout
+      - aws-cli/setup
+      - run:
+          name: Upload Glue Scripts to S3
+          command: |
+            SCRIPTS_BUCKET=$(aws s3 ls | grep "data-pipeline-poc-scripts" | awk '{print $3}')
+            aws s3 sync data-pipeline-poc/glue/ "s3://${SCRIPTS_BUCKET}/glue-scripts/" \
+              --delete --exclude "__pycache__/*"
+            echo "Glue scripts deployed to s3://${SCRIPTS_BUCKET}/glue-scripts/"
+
+  integration-test:
+    executor: default
+    steps:
+      - checkout
+      - aws-cli/setup
+      - run:
+          name: Upload Sample Data
+          command: |
+            LANDING_BUCKET=$(aws s3 ls | grep "data-pipeline-poc-landing" | awk '{print $3}')
+            aws s3 cp data-pipeline-poc/sample-data/orders.csv \
+              "s3://${LANDING_BUCKET}/orders/orders.csv"
+      - run:
+          name: Trigger Step Functions Pipeline
+          no_output_timeout: 15m
+          command: |
+            SFN_ARN=$(aws stepfunctions list-state-machines \
+              --query "stateMachines[?contains(name,'data-pipeline-poc')].stateMachineArn" \
+              --output text)
+            EXECUTION_ARN=$(aws stepfunctions start-execution \
+              --state-machine-arn "$SFN_ARN" \
+              --query "executionArn" --output text)
+            echo "Started execution: $EXECUTION_ARN"
+
+            for i in $(seq 1 60); do
+              STATUS=$(aws stepfunctions describe-execution \
+                --execution-arn "$EXECUTION_ARN" \
+                --query "status" --output text)
+              echo "Attempt $i - Status: $STATUS"
+              if [ "$STATUS" = "SUCCEEDED" ]; then
+                echo "Pipeline completed successfully"
+                exit 0
+              elif [ "$STATUS" = "FAILED" ] || [ "$STATUS" = "TIMED_OUT" ] || [ "$STATUS" = "ABORTED" ]; then
+                echo "Pipeline failed with status: $STATUS"
+                exit 1
+              fi
+              sleep 10
+            done
+            echo "Timed out waiting for pipeline"
+            exit 1
+
+workflows:
+  validate-and-deploy:
+    jobs:
+      - terraform-validate
+
+      - terraform-plan:
+          requires:
+            - terraform-validate
+          context: aws-sandbox
+          filters:
+            branches:
+              ignore: main
+
+      - terraform-apply:
+          requires:
+            - terraform-plan
+          context: aws-sandbox
+          filters:
+            branches:
+              only: main
+
+      - deploy-glue-scripts:
+          requires:
+            - terraform-apply
+          context: aws-sandbox
+          filters:
+            branches:
+              only: main
+
+      - integration-test:
+          requires:
+            - deploy-glue-scripts
+          context: aws-sandbox
+          filters:
+            branches:
+              only: main
