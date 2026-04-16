@@ -88,9 +88,9 @@ resource "aws_sfn_state_machine" "data_pipeline" {
         Type     = "Task"
         Resource = "arn:aws:states:::sns:publish"
         Parameters = {
-          TopicArn  = aws_sns_topic.pipeline_notifications.arn
+          TopicArn    = aws_sns_topic.pipeline_notifications.arn
           "Message.$" = "States.Format('Pipeline failed: {}', $.Error)"
-          Subject   = "Pipeline FAILED: ${var.project_name}"
+          Subject     = "Pipeline FAILED: ${var.project_name}"
         }
         Next = "FailState"
       }

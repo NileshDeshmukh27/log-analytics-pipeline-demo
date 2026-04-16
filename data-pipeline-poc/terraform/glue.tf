@@ -38,7 +38,7 @@ resource "aws_glue_job" "bronze_ingestion" {
     "--TARGET_BUCKET"                    = local.data_lake_bucket_names["bronze"]
     "--TARGET_DATABASE"                  = aws_glue_catalog_database.bronze.name
     "--TempDir"                          = "s3://${local.scripts_bucket_name}/glue-temp/"
-    "--enable-continuous-cloudwatch-log"  = "true"
+    "--enable-continuous-cloudwatch-log" = "true"
   }
 }
 
@@ -66,7 +66,7 @@ resource "aws_glue_job" "silver_transform" {
     "--TARGET_BUCKET"                    = local.data_lake_bucket_names["silver"]
     "--TARGET_DATABASE"                  = aws_glue_catalog_database.silver.name
     "--TempDir"                          = "s3://${local.scripts_bucket_name}/glue-temp/"
-    "--enable-continuous-cloudwatch-log"  = "true"
+    "--enable-continuous-cloudwatch-log" = "true"
   }
 }
 
@@ -94,6 +94,6 @@ resource "aws_glue_job" "gold_aggregate" {
     "--TARGET_BUCKET"                    = local.data_lake_bucket_names["gold"]
     "--TARGET_DATABASE"                  = aws_glue_catalog_database.gold.name
     "--TempDir"                          = "s3://${local.scripts_bucket_name}/glue-temp/"
-    "--enable-continuous-cloudwatch-log"  = "true"
+    "--enable-continuous-cloudwatch-log" = "true"
   }
 }

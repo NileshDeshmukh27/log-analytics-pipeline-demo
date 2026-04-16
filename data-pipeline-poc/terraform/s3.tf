@@ -140,8 +140,8 @@ locals {
     for zone in local.s3_zones :
     zone => aws_cloudformation_stack.data_lake[zone].outputs["BucketArn"]
   }
-  scripts_bucket_name      = aws_cloudformation_stack.scripts.outputs["BucketName"]
-  scripts_bucket_arn       = aws_cloudformation_stack.scripts.outputs["BucketArn"]
+  scripts_bucket_name        = aws_cloudformation_stack.scripts.outputs["BucketName"]
+  scripts_bucket_arn         = aws_cloudformation_stack.scripts.outputs["BucketArn"]
   athena_results_bucket_name = aws_cloudformation_stack.athena_results.outputs["BucketName"]
 }
 
