@@ -1,0 +1,37 @@
+[project]
+name = "log-analytics-pipeline"
+version = "0.1.0"
+description = "AWS Glue log analytics pipeline with CDK infrastructure"
+requires-python = ">=3.11"
+dependencies = [
+    "aws-cdk-lib==2.150.0",
+    "constructs==10.3.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==8.2.0",
+    "hypothesis==6.100.0",
+    "ruff==0.4.4",
+]
+glue = [
+    "pyspark==3.5.1",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "W"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.setuptools.packages.find]
+include = ["infra*", "glue_scripts*"]
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
