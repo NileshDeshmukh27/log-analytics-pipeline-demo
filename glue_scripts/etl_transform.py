@@ -208,15 +208,8 @@ if __name__ == "__main__":
     from awsglue.job import Job
     from awsglue.utils import getResolvedOptions
     from pyspark.context import SparkContext
-    from pyspark.sql import functions as F
-    from pyspark.sql.types import (
-        BooleanType,
-        IntegerType,
-        StringType,
-        StructField,
-        StructType,
-        TimestampType,
-    )
+    from pyspark.sql import functions as F  # noqa: N812
+    from pyspark.sql.types import IntegerType
 
     # Initialize Glue context
     args = getResolvedOptions(
@@ -257,18 +250,20 @@ if __name__ == "__main__":
         records_skipped = records_read - records_valid
 
         # Transform
-        processed_df = valid_df.select(
+        # First normalize log_level, then derive is_error from the normalized value
+        normalized_df = valid_df.withColumn(
+            "log_level_upper", F.upper(F.col("log_level"))
+        )
+
+        processed_df = normalized_df.select(
             F.to_utc_timestamp(F.col("timestamp"), "UTC").alias("timestamp"),
-            F.upper(F.col("log_level")).alias("log_level"),
+            F.col("log_level_upper").alias("log_level"),
             F.col("service_name"),
             F.col("message"),
             F.col("request_id"),
             F.col("duration_ms").cast(IntegerType()),
-            F.when(
-                F.upper(F.col("log_level")).isin("WARN", "ERROR", "FATAL"),
-                F.lit(True),
-            )
-            .otherwise(F.lit(False))
+            F.col("log_level_upper")
+            .isin("WARN", "ERROR", "FATAL")
             .alias("is_error"),
             F.date_format(F.col("timestamp"), "yyyy-MM-dd").alias("log_date"),
             F.date_format(F.col("timestamp"), "yyyy").alias("year"),
