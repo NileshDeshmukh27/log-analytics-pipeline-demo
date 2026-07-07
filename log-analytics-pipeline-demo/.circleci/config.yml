@@ -1,0 +1,311 @@
+# =============================================================================
+# COS Data Platform — CircleCI Pipeline Configuration (Full E2E Demo)
+# =============================================================================
+# Generated from: steering/circleci.md
+#
+# This is a COMPLETE, RUNNABLE pipeline — not a stub.
+# Connect a repo with this config to CircleCI and it will execute end-to-end.
+#
+# Pipeline shape:  lint → test → build (cdk synth) → deploy-dev → approve → deploy-prod
+# Auth:            OIDC via circleci/aws-cli orb (no static credentials anywhere)
+# Environments:    dev + production only (no staging)
+# Runtime:         Python 3.11 + Node.js 20 (for CDK CLI)
+# Deploy method:   AWS CDK (Python) — cdk bootstrap + cdk deploy via OIDC role
+#
+# =============================================================================
+# PREREQUISITES — These files MUST exist in your repo for the pipeline to pass:
+# =============================================================================
+#   - pyproject.toml          (Python dependencies + project metadata)
+#   - tests/                  (Directory with at least one test file)
+#   - infrastructure/cdk.json (CDK app configuration)
+#   - infrastructure/app.py   (CDK app entry point)
+# =============================================================================
+#
+# ┌─────────────────────────────────────────────────────────────────────┐
+# │ HANDOFF BOUNDARY                                                     │
+# │                                                                      │
+# │ CircleCI owns: orchestration, gating, auth, caching, reporting       │
+# │ CDK owns:      infrastructure definition, CloudFormation deployment  │
+# │                                                                      │
+# │ Handoff point: the `cdk deploy` command in deploy-dev / deploy-prod  │
+# │ Before that line = CircleCI's responsibility                         │
+# │ After that line  = CDK/CloudFormation's responsibility               │
+# └─────────────────────────────────────────────────────────────────────┘
+# =============================================================================
+
+version: 2.1
+
+# -----------------------------------------------------------------------------
+# Orbs — pinned versions for reproducibility
+# -----------------------------------------------------------------------------
+orbs:
+  aws-cli: circleci/aws-cli@4.1
+  # Provides OIDC role assumption via aws-cli/setup command
+  # No static credentials stored or exported — uses CircleCI's OIDC token
+
+  node: circleci/node@5.2
+  # Provides Node.js installation for CDK CLI
+  # CDK CLI is an npm package that requires Node.js runtime
+
+# -----------------------------------------------------------------------------
+# Executors
+# -----------------------------------------------------------------------------
+executors:
+  python-node:
+    docker:
+      - image: cimg/python:3.11-node
+        # Combined image: Python 3.11 + Node.js (LTS)
+        # Python: for application code, CDK app, pytest, linting
+        # Node.js: for CDK CLI (npm install -g aws-cdk)
+    resource_class: medium
+    working_directory: ~/project
+
+# -----------------------------------------------------------------------------
+# Commands — reusable step sequences
+# -----------------------------------------------------------------------------
+commands:
+
+  # === PYTHON DEPENDENCIES ===
+  install-python-deps:
+    description: "Install Python dependencies with pip caching"
+    steps:
+      - restore_cache:
+          keys:
+            - cos-py-deps-v1-{{ checksum "pyproject.toml" }}
+            - cos-py-deps-v1-
+      - run:
+          name: Install Python dependencies
+          command: pip install -e ".[dev]"
+      - save_cache:
+          key: cos-py-deps-v1-{{ checksum "pyproject.toml" }}
+          paths:
+            - ~/.cache/pip
+
+  # === CDK DEPENDENCIES ===
+  install-cdk-deps:
+    description: "Install CDK CLI globally + infrastructure npm deps"
+    steps:
+      - restore_cache:
+          keys:
+            - cos-node-deps-v1-{{ checksum "infrastructure/package-lock.json" }}
+            - cos-node-deps-v1-
+      - run:
+          name: Install AWS CDK CLI
+          command: sudo npm install -g aws-cdk
+      - run:
+          name: Install CDK infrastructure dependencies
+          command: |
+            if [ -f infrastructure/package-lock.json ]; then
+              cd infrastructure && npm ci
+            fi
+      - save_cache:
+          key: cos-node-deps-v1-{{ checksum "infrastructure/package-lock.json" }}
+          paths:
+            - infrastructure/node_modules
+
+  # === AUTH (OIDC) — THE HANDOFF ENTRY POINT ===
+  assume-aws-role:
+    description: |
+      Assume AWS IAM role via OIDC token exchange.
+      NO static credentials. NO aws configure. NO exported keys.
+      The aws-cli orb exchanges CircleCI's OIDC token with AWS STS.
+      After this step, all subsequent AWS/CDK commands use temporary creds.
+    steps:
+      - aws-cli/setup:
+          role_arn: ${AWS_ROLE_ARN}
+          region: us-east-1
+          role_session_name: "circleci-cos-data-${CIRCLE_BUILD_NUM}"
+
+  # === CDK BOOTSTRAP (idempotent — safe to re-run) ===
+  cdk-bootstrap:
+    description: |
+      Bootstraps CDK toolkit stack in the target account/region.
+      Creates: S3 staging bucket, ECR repo, IAM roles for CloudFormation.
+      Idempotent: no-ops if already bootstrapped. Safe to run every time.
+    steps:
+      - run:
+          name: CDK bootstrap (idempotent)
+          command: |
+            cd infrastructure
+            cdk bootstrap aws://${AWS_ACCOUNT_ID}/us-east-1 --ci
+
+  # === CDK DEPLOY — THE HANDOFF POINT ===
+  cdk-deploy:
+    description: |
+      Deploys CDK stacks via CloudFormation.
+      --require-approval never: CircleCI's approval gate is the human check
+      --ci: non-interactive mode (no TTY prompts)
+      
+      NOTE: Do NOT use --all unless multiple stacks are explicitly defined.
+      For single-stack apps, plain `cdk deploy` is correct.
+      
+      AFTER THIS COMMAND: CDK/CloudFormation owns the deployment.
+      If it fails, CloudFormation auto-rolls back. CircleCI reports failure.
+    steps:
+      - run:
+          name: CDK deploy
+          command: |
+            cd infrastructure
+            cdk deploy --require-approval never --ci --app cdk.out --outputs-file cdk-outputs.json
+      - store_artifacts:
+          path: infrastructure/cdk-outputs.json
+          destination: cdk-outputs
+
+# -----------------------------------------------------------------------------
+# Jobs
+# -----------------------------------------------------------------------------
+jobs:
+
+  # ┌────────────────────────────────────────────────────────────────────┐
+  # │ QUALITY GATES — run on EVERY branch (feature + main)              │
+  # │ No AWS credentials needed. No deployment. Just code validation.   │
+  # └────────────────────────────────────────────────────────────────────┘
+
+  lint:
+    executor: python-node
+    steps:
+      - checkout
+      - install-python-deps
+      - run:
+          name: Check formatting (black)
+          command: black --check src/ tests/ infrastructure/
+      - run:
+          name: Lint (ruff)
+          command: ruff check src/ tests/ infrastructure/
+      - run:
+          name: Type check (mypy)
+          command: mypy src/
+
+  test:
+    executor: python-node
+    steps:
+      - checkout
+      - install-python-deps
+      - run:
+          name: Run pytest (unit + CDK assertions)
+          command: |
+            pytest tests/ \
+              --junitxml=test-results/results.xml \
+              --cov=src/ \
+              --cov-report=html:coverage-report \
+              --cov-report=term-missing
+      - store_test_results:
+          path: test-results
+      - store_artifacts:
+          path: coverage-report
+          destination: coverage
+
+  build:
+    executor: python-node
+    steps:
+      - checkout
+      - install-python-deps
+      - install-cdk-deps
+      - run:
+          name: Package Python application
+          command: |
+            mkdir -p dist
+            zip -r dist/package.zip src/ -x "*.pyc" -x "__pycache__/*"
+      - run:
+          name: CDK synth — validate infrastructure templates
+          # cdk synth generates CloudFormation but does NOT deploy.
+          # Catches: missing props, circular deps, invalid constructs.
+          # This is a BUILD step, not a DEPLOY step.
+          # NOTE: Do NOT use --all unless multiple stacks are explicitly defined.
+          command: |
+            cd infrastructure
+            cdk synth --ci --quiet
+      - persist_to_workspace:
+          root: ~/project
+          paths:
+            - .
+
+  # ┌────────────────────────────────────────────────────────────────────┐
+  # │ DEPLOY JOBS — run ONLY on main branch                             │
+  # │ AWS OIDC credentials assumed here. CDK deploys infrastructure.    │
+  # │                                                                    │
+  # │ HANDOFF: CircleCI authenticates → CDK deploys → CloudFormation    │
+  # │          manages resources. If CDK fails, CF rolls back.          │
+  # └────────────────────────────────────────────────────────────────────┘
+
+  deploy-dev:
+    executor: python-node
+    steps:
+      - attach_workspace:
+          at: ~/project
+      - install-cdk-deps
+      # --- OIDC AUTH: CircleCI exchanges token with AWS STS ---
+      - assume-aws-role
+      # --- CDK BOOTSTRAP: ensure target account is ready ---
+      - cdk-bootstrap
+      # --- CDK DEPLOY: handoff to CloudFormation ---
+      - cdk-deploy
+
+  deploy-prod:
+    executor: python-node
+    steps:
+      - attach_workspace:
+          at: ~/project
+      - install-cdk-deps
+      # --- OIDC AUTH: CircleCI exchanges token with AWS STS ---
+      - assume-aws-role
+      # --- CDK BOOTSTRAP: ensure target account is ready ---
+      - cdk-bootstrap
+      # --- CDK DEPLOY: handoff to CloudFormation ---
+      - cdk-deploy
+
+# -----------------------------------------------------------------------------
+# Workflows — orchestration with governance gates
+# -----------------------------------------------------------------------------
+workflows:
+  build-test-deploy:
+    jobs:
+
+      # === QUALITY GATES: every branch gets feedback ===
+      - lint:
+          filters:
+            branches:
+              only: /.*/
+
+      - test:
+          requires:
+            - lint
+          filters:
+            branches:
+              only: /.*/
+
+      - build:
+          requires:
+            - test
+          filters:
+            branches:
+              only: /.*/
+
+      # === DEPLOY TO DEV: automatic on main (no manual step) ===
+      - deploy-dev:
+          requires:
+            - build
+          context:
+            - aws-oidc-dev
+          filters:
+            branches:
+              only: main
+
+      # === MANUAL APPROVAL GATE: human must click before prod ===
+      - approve-prod:
+          type: approval
+          requires:
+            - deploy-dev
+          filters:
+            branches:
+              only: main
+
+      # === DEPLOY TO PRODUCTION: only after human approval ===
+      - deploy-prod:
+          requires:
+            - approve-prod
+          context:
+            - aws-oidc-prod
+          filters:
+            branches:
+              only: main
